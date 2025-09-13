@@ -1,0 +1,306 @@
+---
+title: "STAT 440 causal inference EM"
+output: html_document
+date: "2025-04-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{R}
+library(bartcs)
+library(stats)
+library(matrixStats)
+
+data(ihdp, package = "bartcs")
+T_vec <- ihdp$treatment
+Y_vec <- ihdp$y_factual
+X_df  <- ihdp[, grep("^X\\d+$", names(ihdp))]
+X_df <- X_df[-c(1,2,3,4,5,6)]
+X_mat <- as.matrix(X_df)
+
+n <- length(T_vec)
+p <- ncol(X_mat)
+
+inv_logit <- function(z) {
+  1 / (1 + exp(-z))
+}
+
+ihdp1 <- subset(ihdp, treatment == 1)
+ihdp0 <- subset(ihdp, treatment == 0)
+
+tau_obs <- mean(ihdp1$y_factual) - mean(ihdp0$y_factual)
+tau_obs
+
+tau_true <- mean(c(ihdp1$y_factual, ihdp0$y_cfactual)) - mean(c(ihdp0$y_factual, ihdp1$y_cfactual))
+tau_true
+```
+
+```{R}
+# 2) E‑Step (Monte Carlo approximation) ---------------------------------------
+e_step <- function(theta, T, Y, X, MC = 200L) {
+  n <- length(T)
+  U_hat <- numeric(n)
+  for (i in seq_len(n)) {
+    U_samples <- rnorm(MC)
+    eta_T <- theta$alpha0 +
+             theta$alpha_U * U_samples +
+             sum(X[i, ] * theta$alpha_X)
+    p_T <- inv_logit(eta_T)
+    lT <- dbinom(T[i], size = 1, prob = p_T)
+
+    mu_Y <- theta$beta0 +
+            theta$tau * T[i] +
+            theta$beta_U * U_samples +
+            sum(X[i, ] * theta$beta_X)
+    lY <- dnorm(Y[i], mean = mu_Y, sd = sqrt(theta$sigma2))
+
+    log_w <- log(lT) + log(lY)
+    log_w <- log_w - max(log_w)   # stabilise
+    w <- exp(log_w)
+    w <- w / sum(w)
+
+    #w <- lT * lY
+    #w <- w / sum(w)
+    U_hat[i] <- sum(w * U_samples)
+  }
+  U_hat
+}
+# e_step <- function(theta, T, Y, X, tol = 1e-8, max_iter = 100) {
+#   n      <- length(T)
+#   p      <- ncol(X)
+#   U_hat  <- numeric(n)
+# 
+#   Xdot <- function(i, v) sum(X[i, ] * v)
+# 
+#   for (i in seq_len(n)) {
+#     u  <- 0
+#     # Newton Raphson
+#     for (it in seq_len(max_iter)) {
+# 
+#       eta_t <- theta$alpha0 + theta$alpha_U * u + Xdot(i, theta$alpha_X)
+#       mu_y  <- theta$beta0  + theta$tau * T[i] +
+#                theta$beta_U * u + Xdot(i, theta$beta_X)
+# 
+#       p_t   <- inv_logit(eta_t)
+#       resid <- Y[i] - mu_y
+# 
+#       g <- -u + theta$alpha_U * (T[i] - p_t) + theta$beta_U  * resid / theta$sigma2
+#       h <- -1 - theta$alpha_U^2 * p_t * (1 - p_t) - theta$beta_U^2  / theta$sigma2
+# 
+#       step <- g / h
+#       u_new <- u - step
+# 
+#       if (abs(step) < tol) break
+#       u <- u_new
+#     }
+#     U_hat[i] <- u_new
+#   }
+#   U_hat
+# }
+
+m_step <- function(U_hat, T, Y, X) {
+  data_T <- data.frame(T = T, U = U_hat, X)
+
+  fit_T <- suppressWarnings(glm(T ~ U + ., data = data_T, family = binomial, control = glm.control(maxit = 100, epsilon = 1e-8)))
+  coefs_T <- coef(fit_T)
+
+  data_Y <- data.frame(Y = Y, T = T, U = U_hat, X)
+  fit_Y <- lm(Y ~ T + U + ., data = data_Y)
+  coefs_Y <- coef(fit_Y)
+
+  sigma2_new <- sum(residuals(fit_Y)^2) / length(Y)
+  sigma2_new <-max(sigma2_new, 1e-6)
+
+  list(
+    alpha0  = coefs_T["(Intercept)"],
+    alpha_U = coefs_T["U"],
+    alpha_X = coefs_T[grepl("^X", names(coefs_T))],#coefs_T[ setdiff(names(coefs_T), "(Intercept)") ][-1],
+    beta0   = coefs_Y["(Intercept)"],
+    tau     = coefs_Y["T"],
+    beta_U  = coefs_Y["U"],
+    beta_X  = coefs_Y[grepl("^X", names(coefs_Y))],#coefs_Y[ setdiff(names(coefs_Y), c("(Intercept)","T","U")) ],
+    sigma2  = sigma2_new
+  )
+}
+
+log_lik_complete <- function(theta, U_hat, T, Y, X) {
+  ll_U <- sum(dnorm(U_hat, 0, 1, log = TRUE))
+  
+  eta_T <- theta$alpha0 +
+           theta$alpha_U * U_hat +
+           X %*% theta$alpha_X
+  ll_T <- sum(dbinom(T, 1, inv_logit(eta_T), log = TRUE))
+  
+  mu_Y <- theta$beta0 +
+          theta$tau * T +
+          theta$beta_U * U_hat +
+          X %*% theta$beta_X
+  ll_Y <- sum(dnorm(Y, mu_Y, sqrt(theta$sigma2), log = TRUE))
+  
+  ll_U + ll_T + ll_Y
+}
+
+em_algorithm <- function(T, Y, X,
+                         theta_init,
+                         max_iter = 200L,
+                         tol = 1e-6) {
+  theta <- theta_init
+  ll_hist <- numeric(max_iter)
+  tau_hist <- numeric(max_iter)
+  
+  for (iter in seq_len(max_iter)) {
+    progress(iter,max_iter)
+    U_hat <- e_step(theta, T, Y, X)
+    theta <- m_step(U_hat, T, Y, X)
+    
+    ll_hist[iter]  <- log_lik_complete(theta, U_hat, T, Y, X)
+    tau_hist[iter] <- theta$tau
+    
+    # if (iter > 1
+    #     && !any(is.na(ll_hist[c(iter, iter-1)]))
+    #     && abs(ll_hist[iter] - ll_hist[iter - 1]) < tol) {
+    #   break
+    # }
+  }
+  list(
+    theta    = theta,
+    U_hat    = U_hat,
+    ll_hist  = ll_hist[1:iter],
+    tau_hist = tau_hist[1:iter],
+    iters    = iter
+  )
+}
+```
+
+```{R}
+set.seed(20250417)
+inits <- replicate(100, {
+  list(
+    alpha0  = rnorm(1),
+    alpha_U = rnorm(1),
+    alpha_X = rnorm(p),
+    beta0   = rnorm(1),
+    tau     = rnorm(1),
+    beta_U  = rnorm(1),
+    beta_X  = rnorm(p),
+    sigma2  = runif(1, 0.5, 2.0)
+  )
+}, simplify = FALSE)
+
+results <- lapply(c(inits[83]), function(init) {
+  em_algorithm(T_vec, Y_vec, X_mat, init, max_iter = 50)
+})
+final_ll <- sapply(results, function(res) tail(res$ll_hist, 1))
+best_run <- results[[which.min(final_ll)]]
+```
+
+```{R}
+par(mfrow = c(1,2))
+plot(-best_run$ll_hist, type = "l", xlab = "Iteration (t)", ylab = "-Log likelihood", main = "EM Convergence")
+plot(best_run$tau_hist, type = "l", xlab = "Iteration (t)", ylab = expression(tau), main = "ATE Convergence")
+abline(h = tau_true, col='red', lty=1)
+abline(h = tau_obs, col='blue', lty=2)
+legend("bottomright",
+       legend = c("True ATE", "Observed ATE"),
+       col = c("red", "blue"),
+       lty = c(1, 2),
+       bty = "n")
+```
+
+
+```{R}
+best_run <- results[[77]]
+par(mfrow = c(1,2))
+plot(-best_run$ll_hist, type = "l", xlab = "iter", ylab = "-Loglikelihood", main = "EM Convergence")
+plot(best_run$tau_hist, type = "l", xlab = "iter", ylab = expression(tau), main = "ATE Convergence")
+abline(h = tau_true, col='red')
+abline(h = tau_obs, col='blue')
+```
+
+```{R}
+# Load data
+library(bartcs)
+data(ihdp)
+
+# Outcome and Treatment
+Y <- ihdp$y_factual
+T <- ihdp$treatment
+
+# Covariates
+X <- ihdp[, paste0("X", 1:25)]
+
+# 1. Logistic model of T ~ X
+treat_model <- glm(T ~ ., data = data.frame(T = T, X), family = binomial)
+summary(treat_model)
+
+# Predict probabilities of treatment assignment
+T_prob <- predict(treat_model, type = "response")
+
+# Evaluate model performance
+library(pROC)
+auc_treat <- auc(T, T_prob)
+cat("AUC for T ~ X:", round(auc_treat, 3), "\n")
+
+# 2. Outcome model Y ~ T + X (no U)
+outcome_model <- lm(Y ~ T + ., data = data.frame(Y = Y, T = T, X))
+summary(outcome_model)
+
+# Residual analysis
+resid_outcome <- resid(outcome_model)
+
+# Histogram of residuals
+hist(resid_outcome, breaks = 40, main = "Residuals of Outcome Model", xlab = "Residuals")
+
+# QQ-plot for normality
+qqnorm(resid_outcome); qqline(resid_outcome)
+
+# 3. Try adding first PC as proxy for latent U
+X_pca <- prcomp(X, center = TRUE, scale. = TRUE)
+U_hat <- X_pca$x[,1]  # top principal component
+
+# Model with proxy U_hat
+model_with_U <- lm(Y ~ T + U_hat + ., data = data.frame(Y = Y, T = T, U_hat = U_hat, X))
+summary(model_with_U)
+
+# Compare AIC
+cat("AIC without U:", AIC(outcome_model), "\n")
+cat("AIC with U_hat:", AIC(model_with_U), "\n")
+
+```
+
+```{R}
+library(pROC)
+theta <- best_run$theta
+p_tilde <- inv_logit(theta$alpha0 +
+                     theta$alpha_U * best_run$U_hat +
+                     X_mat %*% theta$alpha_X)
+roc_obj <- roc(T_vec, p_tilde)
+print(auc(roc_obj))
+```
+
+```{R}
+Y_pred <- predict(lm(Y_vec ~ T_vec + best_run$U_hat + X_mat))
+rmse <- sqrt(mean((Y_vec - Y_pred)^2))
+print(rmse)
+```
+
+```{R}
+bias <- abs(tail(best_run$theta$tau, 1) - tau_true)
+bias
+
+observed_bias <- abs(tau_obs - tau_true)
+observed_bias
+```
+
+
+
+
+
+
+
+
+
+
+

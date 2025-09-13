@@ -1,0 +1,775 @@
+---
+title: "STAT 440 Project"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{R}
+# Load necessary libraries
+library(mvtnorm)
+library(mclust)
+library(cluster)       # For silhouette
+library(factoextra)    # For clustering metrics
+library(psych)         # For effect size calculations
+
+# --- Data Preprocessing ---
+set.seed(123)
+# Read data
+raw_data <- read.csv("disease_diagnosis.csv", stringsAsFactors = FALSE)
+
+# Remove non-informative columns
+data <- subset(raw_data, select = -Patient_ID)
+
+# Remove constant columns
+const_cols <- sapply(data, function(x) length(unique(x)) == 1)
+data <- data[, !const_cols]
+
+# Handle missing values and duplicates
+data <- na.omit(data)
+data <- data[!duplicated(data), ]
+
+# Convert character columns to numeric factors
+char_cols <- sapply(data, is.character)
+data[, char_cols] <- lapply(data[, char_cols], function(x) as.numeric(as.factor(x)))
+
+# Standardize numeric features
+numeric_features <- sapply(data, is.numeric)
+data[, numeric_features] <- scale(data[, numeric_features])
+
+# --- Revised EM Algorithm for GMM ---
+em_gmm <- function(data, K, observed_cols, max_iter = 100, tol = 1e-4, n_init = 5){
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  D <- ncol(data_mat)
+  
+  best_model <- NULL
+  best_ll <- -Inf
+  
+  # Multiple initializations to avoid local optima
+  for(init in 1:n_init) {
+    # Initialize using kmeans for cluster centers
+    #cluster_init <- kmeans(data_mat, centers = K)
+    mu <- data_mat[sample(1:N, K), ]#cluster_init$centers
+    pi_k <- rep(1/K, K)
+    sigma <- array(rep(diag(D), K), dim = c(D, D, K))
+    
+    log_likelihood_old <- -Inf
+    for (iter in 1:max_iter){
+      # E-step: compute log responsibilities (log_q) with stabilized covariances
+      log_q <- matrix(0, N, K)
+      for (k in 1:K){
+        sigma_reg <- sigma[,,k] + diag(1e-6, D)
+        log_q[, k] <- log(pi_k[k]) + dmvnorm(data_mat, mean = mu[k,], sigma = sigma_reg, log = TRUE)
+      }
+      # Log-sum-exp trick to normalize and compute log likelihood per observation
+      log_row_max <- apply(log_q, 1, max)
+      log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+      q <- exp(log_q - log_sum_exp)
+      
+      # M-step: update effective cluster sizes, mixing proportions, means, and covariances
+      Nk <- colSums(q)
+      pi_k <- Nk / N
+      for (k in 1:K){
+        mu[k,] <- colSums(q[, k] * data_mat) / Nk[k]
+        diff <- sweep(data_mat, 2, mu[k,])
+        sigma[,,k] <- (t(diff) %*% (diff * q[, k]) / Nk[k]) + diag(1e-6, D)
+      }
+      
+      # Compute overall log likelihood
+      log_likelihood_new <- sum(log_sum_exp)
+      
+      # Convergence check using change in log likelihood
+      if(abs(log_likelihood_new - log_likelihood_old) < tol) break
+      log_likelihood_old <- log_likelihood_new
+    }
+    
+    # Store the best model from multiple initializations
+    if(log_likelihood_new > best_ll){
+      best_model <- list(mu = mu, sigma = sigma, pi = pi_k, q = q, log_likelihood = log_likelihood_new)
+      best_ll <- log_likelihood_new
+    }
+  }
+  
+  return(best_model)
+}
+
+# --- Prediction Function using log probabilities ---
+predict_latent <- function(data, model, observed_cols) {
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  K <- length(model$pi)
+  
+  log_q <- matrix(0, N, K)
+  for (k in 1:K) {
+    sigma_reg <- model$sigma[,,k] + diag(1e-6, ncol(data_mat))
+    log_q[, k] <- log(model$pi[k]) + dmvnorm(data_mat, mean = model$mu[k,], sigma = sigma_reg, log = TRUE)
+  }
+  # Normalize using the log-sum-exp trick
+  log_row_max <- apply(log_q, 1, max)
+  log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+  q <- exp(log_q - log_sum_exp)
+  
+  apply(q, 1, which.max)
+}
+
+# --- Apply EM clustering ---
+
+# Define confounders and outcome variables explicitly
+confounders <- c("Age", "Gender")
+outcome_vars <- c("Diagnosis", "Severity", "Treatment_Plan")
+observed_cols <- c("Symptom_1", "Symptom_2", "Symptom_3", 
+                   "Heart_Rate_bpm", "Body_Temperature_C", 
+                   "Blood_Pressure_mmHg", "Oxygen_Saturation_.")
+
+#em_result <- em_gmm(data, K = 5, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+
+#data$latent_class <- apply(em_result$q, 1, which.max)
+
+# Aggregate cluster results
+#print(aggregate(data[, observed_cols], by = list(Latent_Class = data$latent_class), mean))
+
+# --- Visualization ---
+#par(mfrow = c(1, length(outcome_vars)))
+#for (var in outcome_vars) {
+#  boxplot(data[[var]] ~ data$latent_class,
+#          main = paste("Latent Class vs", var),
+#          xlab = "Latent Class", ylab = var)
+#}
+
+# --- Model Training and Prediction ---
+
+# Train-test split
+set.seed(123)  # For reproducible split
+train_idx <- sample(seq_len(nrow(data)), size = 0.7 * nrow(data))
+train_data <- data[train_idx, ]
+test_data <- data[-train_idx, ]
+
+# Train model on training data
+train_em_result <- em_gmm(train_data, K = 5, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+train_data$latent_class <- apply(train_em_result$q, 1, which.max)
+
+# Prediction on test data using the model from training data
+test_pred_classes <- predict_latent(test_data, train_em_result, observed_cols)
+
+# --- Evaluation Metrics ---
+
+# Silhouette score (clustering quality)
+sil <- silhouette(test_pred_classes, dist(test_data[, observed_cols]))
+cat("\nAverage Silhouette Width:", mean(sil[, 3]), "\n")
+
+# Evaluate clustering results for each outcome variable
+for (col in outcome_vars) {
+  cat("\n", col, "\n")
+  tbl <- table(Predicted = test_pred_classes, Actual = test_data[[col]])
+  print(tbl)
+  
+  ari <- adjustedRandIndex(test_pred_classes, test_data[[col]])
+  cat("Adjusted Rand Index:", ari, "\n")
+  
+  # Calculate effect size (eta-squared)
+  aov_model <- aov(test_data[[col]] ~ as.factor(test_pred_classes))
+  eta2 <- summary(aov_model)[[1]][["Sum Sq"]][1] / sum(summary(aov_model)[[1]][["Sum Sq"]])
+  cat("Effect Size (Eta-squared):", round(eta2, 3), "\n")
+  
+  boxplot(train_data[[col]] ~ train_data$latent_class,
+          main = paste("Train Latent Class vs", col),
+          xlab = "Latent Class", ylab = col)
+}
+```
+
+
+```{R}
+# Load necessary libraries
+library(mvtnorm)
+library(mclust)
+library(cluster)       # For silhouette
+library(factoextra)    # For clustering metrics
+library(psych)         # For effect size calculations
+
+# --- Data Preprocessing ---
+set.seed(123)
+# Read data
+raw_data <- read.csv("Canada_economics.csv", stringsAsFactors = FALSE)
+
+# Remove non-informative columns
+data <- subset(raw_data, select = -c(Country.Name, Country.Code, Series.Code))
+rownames(data) <- data$Series.Name
+
+# Remove the "Series.Name" column from the data frame since its values are now in the row names.
+data <- subset(data, select = -Series.Name)
+
+# Transpose the data frame: this makes each row (from original columns) into columns.
+# Now, the entries that were originally "Series.Name" become the column names.
+data <- as.data.frame(t(data))
+data$Year <- 1974:2023
+rownames(data) <- NULL
+data <- data[, c(ncol(data), 1:(ncol(data)-1))]
+
+
+# Remove constant columns
+const_cols <- sapply(data, function(x) length(unique(x)) == 1)
+data <- data[, !const_cols]
+data[data == ".."] <- NA
+
+# Handle missing values and duplicates
+data <- na.omit(data)
+data <- data[!duplicated(data), ]
+
+# Convert character columns to numeric factors
+char_cols <- sapply(data, is.character)
+data[, char_cols] <- lapply(data[, char_cols], function(x) as.numeric(as.factor(x)))
+
+# Standardize numeric features
+numeric_features <- sapply(data, is.numeric)
+data[, numeric_features] <- scale(data[, numeric_features])
+
+# --- Revised EM Algorithm for GMM ---
+em_gmm <- function(data, K, observed_cols, max_iter = 100, tol = 1e-4, n_init = 5){
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  D <- ncol(data_mat)
+  
+  best_model <- NULL
+  best_ll <- -Inf
+  
+  # Multiple initializations to avoid local optima
+  for(init in 1:n_init) {
+    # Initialize using kmeans for cluster centers
+    #cluster_init <- kmeans(data_mat, centers = K)
+    mu <- data_mat[sample(1:N, K), ]#cluster_init$centers
+    pi_k <- rep(1/K, K)
+    sigma <- array(rep(diag(D), K), dim = c(D, D, K))
+    
+    log_likelihood_old <- -Inf
+    for (iter in 1:max_iter){
+      # E-step: compute log responsibilities (log_q) with stabilized covariances
+      log_q <- matrix(0, N, K)
+      for (k in 1:K){
+        sigma_reg <- sigma[,,k] + diag(1e-6, D)
+        log_q[, k] <- log(pi_k[k]) + dmvnorm(data_mat, mean = mu[k,], sigma = sigma_reg, log = TRUE)
+      }
+      # Log-sum-exp trick to normalize and compute log likelihood per observation
+      log_row_max <- apply(log_q, 1, max)
+      log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+      q <- exp(log_q - log_sum_exp)
+      
+      # M-step: update effective cluster sizes, mixing proportions, means, and covariances
+      Nk <- colSums(q)
+      pi_k <- Nk / N
+      for (k in 1:K){
+        mu[k,] <- colSums(q[, k] * data_mat) / Nk[k]
+        diff <- sweep(data_mat, 2, mu[k,])
+        sigma[,,k] <- (t(diff) %*% (diff * q[, k]) / Nk[k]) + diag(1e-6, D)
+      }
+      
+      # Compute overall log likelihood
+      log_likelihood_new <- sum(log_sum_exp)
+      
+      # Convergence check using change in log likelihood
+      if(abs(log_likelihood_new - log_likelihood_old) < tol) break
+      log_likelihood_old <- log_likelihood_new
+    }
+    
+    # Store the best model from multiple initializations
+    if(log_likelihood_new > best_ll){
+      best_model <- list(mu = mu, sigma = sigma, pi = pi_k, q = q, log_likelihood = log_likelihood_new)
+      best_ll <- log_likelihood_new
+    }
+  }
+  
+  return(best_model)
+}
+
+# --- Prediction Function using log probabilities ---
+predict_latent <- function(data, model, observed_cols) {
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  K <- length(model$pi)
+  
+  log_q <- matrix(0, N, K)
+  for (k in 1:K) {
+    sigma_reg <- model$sigma[,,k] + diag(1e-6, ncol(data_mat))
+    log_q[, k] <- log(model$pi[k]) + dmvnorm(data_mat, mean = model$mu[k,], sigma = sigma_reg, log = TRUE)
+  }
+  # Normalize using the log-sum-exp trick
+  log_row_max <- apply(log_q, 1, max)
+  log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+  q <- exp(log_q - log_sum_exp)
+  
+  apply(q, 1, which.max)
+}
+
+# --- Apply EM clustering ---
+
+# Define confounders and outcome variables explicitly
+confounders <- c("Inflation, consumer prices (annual %)")
+outcome_vars <- c("Unemployment, total (% of total labor force) (national estimate)")
+observed_cols <- c("Year",
+                   "GDP per capita growth (annual %)",
+                   "GDP growth (annual %)",
+                   "Tax revenue (% of GDP)",
+                   "Inflation, GDP deflator (annual %)",
+                   "Trade (% of GDP)",
+                   "Food imports (% of merchandise imports)",
+                   "Food exports (% of merchandise exports)",
+                   "GDP per capita (current US$)")
+
+#em_result <- em_gmm(data, K = 5, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+
+#data$latent_class <- apply(em_result$q, 1, which.max)
+
+# Aggregate cluster results
+#print(aggregate(data[, observed_cols], by = list(Latent_Class = data$latent_class), mean))
+
+# --- Visualization ---
+#par(mfrow = c(1, length(outcome_vars)))
+#for (var in outcome_vars) {
+#  boxplot(data[[var]] ~ data$latent_class,
+#          main = paste("Latent Class vs", var),
+#          xlab = "Latent Class", ylab = var)
+#}
+
+# --- Model Training and Prediction ---
+
+# Train-test split
+set.seed(123)  # For reproducible split
+train_idx <- sample(seq_len(nrow(data)), size = 0.8 * nrow(data))
+train_data <- data[train_idx, ]
+test_data <- data[-train_idx, ]
+
+# Train model on training data
+train_em_result <- em_gmm(train_data, K = 10, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+train_data$latent_class <- apply(train_em_result$q, 1, which.max)
+
+# Prediction on test data using the model from training data
+test_pred_classes <- predict_latent(test_data, train_em_result, observed_cols)
+
+# --- Evaluation Metrics ---
+
+# Silhouette score (clustering quality)
+sil <- silhouette(test_pred_classes, dist(test_data[, observed_cols]))
+cat("\nAverage Silhouette Width:", mean(sil[, 3]), "\n")
+
+# Evaluate clustering results for each outcome variable
+par(mfrow = c(1, length(outcome_vars)))
+for (col in outcome_vars) {
+  cat("\n", col, "\n")
+  tbl <- table(Predicted = test_pred_classes, Actual = test_data[[col]])
+  print(tbl)
+  
+  ari <- adjustedRandIndex(test_pred_classes, test_data[[col]])
+  cat("Adjusted Rand Index:", ari, "\n")
+  
+  # Calculate effect size (eta-squared)
+  aov_model <- aov(test_data[[col]] ~ as.factor(test_pred_classes))
+  eta2 <- summary(aov_model)[[1]][["Sum Sq"]][1] / sum(summary(aov_model)[[1]][["Sum Sq"]])
+  cat("Effect Size (Eta-squared):", round(eta2, 3), "\n")
+  
+  boxplot(train_data[[col]] ~ train_data$latent_class,
+          main = paste("Train Latent Class vs", col),
+          xlab = "Latent Class", ylab = col)
+}
+```
+
+```{R}
+# --- Load Necessary Libraries ---
+library(mvtnorm)
+library(mclust)
+library(cluster)       # For silhouette analysis
+library(factoextra)    # For clustering metrics
+library(psych)         # For effect size calculations
+library(tableone)      # For balance checking across groups
+
+# --- Data Preprocessing ---
+set.seed(123)
+# Read data
+raw_data <- read.csv("Canada_economics.csv", stringsAsFactors = FALSE)
+
+# Remove non-informative columns
+data <- subset(raw_data, select = -c(Country.Name, Country.Code, Series.Code))
+rownames(data) <- data$Series.Name
+
+# Remove the "Series.Name" column since its values are now the row names
+data <- subset(data, select = -Series.Name)
+
+# Transpose the data frame: now each original row (with Series.Name) becomes a column.
+data <- as.data.frame(t(data))
+#data$Year <- 1974:2023
+rownames(data) <- NULL
+# Make Year the first column
+data <- data[, c(ncol(data), 1:(ncol(data)-1))]
+
+# Remove constant columns and clean missing values
+const_cols <- sapply(data, function(x) length(unique(x)) == 1)
+data <- data[, !const_cols]
+data[data == ".."] <- NA
+
+data <- na.omit(data)
+data <- data[!duplicated(data), ]
+
+# Convert character columns to numeric factors as needed
+char_cols <- sapply(data, is.character)
+data[, char_cols] <- lapply(data[, char_cols], function(x) as.numeric(as.factor(x)))
+
+# Standardize numeric features
+numeric_features <- sapply(data, is.numeric)
+data[, numeric_features] <- scale(data[, numeric_features])
+
+# --- Define Variable Roles for Causal Analysis ---
+# Confounder, outcome, and other observed (control) variables.
+confounders <- c("Inflation, consumer prices (annual %)")
+outcome_vars <- c("Unemployment, total (% of total labor force) (national estimate)")
+observed_cols <- c("Year",
+                   "GDP per capita growth (annual %)",
+                   "GDP growth (annual %)",
+                   "Tax revenue (% of GDP)",
+                   "Inflation, GDP deflator (annual %)",
+                   "Trade (% of GDP)",
+                   "Food imports (% of merchandise imports)",
+                   "Food exports (% of merchandise exports)",
+                   "GDP per capita (current US$)")
+# Note: In the causal framework, we assume that the confounder and other economic indicators 
+# may affect both the outcome (Unemployment) and the latent economic structure.
+
+# --- Conceptual DAG (for reference) ---
+# Our assumed causal structure could be summarized as follows:
+#   Inflation, consumer prices (annual %)  -->  Unemployment, total (% of total labor force)
+#   Other economic indicators (observed_cols) --> Both Inflation and Unemployment.
+# Latent classes (from the EM clustering) may capture unobserved heterogeneity.
+# For formal DAG construction, packages like dagitty can be used.
+
+# --- Revised EM Algorithm for GMM ---
+em_gmm <- function(data, K, observed_cols, max_iter = 100, tol = 1e-4, n_init = 5){
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  D <- ncol(data_mat)
+  
+  best_model <- NULL
+  best_ll <- -Inf
+  
+  # Multiple random initializations to avoid local optima
+  for(init in 1:n_init) {
+    # Initialize centers randomly from the data (or consider kmeans initialization)
+    mu <- data_mat[sample(1:N, K), ]
+    pi_k <- rep(1/K, K)
+    sigma <- array(rep(diag(D), K), dim = c(D, D, K))
+    
+    log_likelihood_old <- -Inf
+    for (iter in 1:max_iter){
+      # E-step: Calculate log responsibilities for each component
+      log_q <- matrix(0, N, K)
+      for (k in 1:K){
+        sigma_reg <- sigma[,,k] + diag(1e-6, D)
+        log_q[, k] <- log(pi_k[k]) + dmvnorm(data_mat, mean = mu[k,], sigma = sigma_reg, log = TRUE)
+      }
+      # Normalize log probabilities using the log-sum-exp trick
+      log_row_max <- apply(log_q, 1, max)
+      log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+      q <- exp(log_q - log_sum_exp)
+      
+      # M-step: Update model parameters
+      Nk <- colSums(q)
+      pi_k <- Nk / N
+      for (k in 1:K){
+        mu[k,] <- colSums(q[, k] * data_mat) / Nk[k]
+        diff <- sweep(data_mat, 2, mu[k,])
+        sigma[,,k] <- (t(diff) %*% (diff * q[, k]) / Nk[k]) + diag(1e-6, D)
+      }
+      
+      log_likelihood_new <- sum(log_sum_exp)
+      if(abs(log_likelihood_new - log_likelihood_old) < tol) break
+      log_likelihood_old <- log_likelihood_new
+    }
+    
+    # Keep the best model from all initializations
+    if(log_likelihood_new > best_ll){
+      best_model <- list(mu = mu, sigma = sigma, pi = pi_k, q = q, log_likelihood = log_likelihood_new)
+      best_ll <- log_likelihood_new
+    }
+  }
+  
+  return(best_model)
+}
+
+# --- Prediction Function using Log Probabilities ---
+predict_latent <- function(data, model, observed_cols) {
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  K <- length(model$pi)
+  
+  log_q <- matrix(0, N, K)
+  for (k in 1:K) {
+    sigma_reg <- model$sigma[,,k] + diag(1e-6, ncol(data_mat))
+    log_q[, k] <- log(model$pi[k]) + dmvnorm(data_mat, mean = model$mu[k,], sigma = sigma_reg, log = TRUE)
+  }
+  # Normalize using log-sum-exp trick
+  log_row_max <- apply(log_q, 1, max)
+  log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+  q <- exp(log_q - log_sum_exp)
+  
+  apply(q, 1, which.max)
+}
+
+# --- Apply EM Clustering ---
+
+# (Optional) Uncomment to run on the full dataset:
+# em_result <- em_gmm(data, K = 5, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+# data$latent_class <- apply(em_result$q, 1, which.max)
+# print(aggregate(data[, observed_cols], by = list(Latent_Class = data$latent_class), mean))
+
+# --- Model Training and Prediction Setup ---
+
+# Train-test split for evaluating causal effects
+set.seed(123)
+train_idx <- sample(seq_len(nrow(data)), size = 0.8 * nrow(data))
+train_data <- data[train_idx, ]
+test_data <- data[-train_idx, ]
+
+# Train clustering model on training data using only observed economic indicators
+train_em_result <- em_gmm(train_data, K = 5, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+train_data$latent_class <- apply(train_em_result$q, 1, which.max)
+
+# Predict latent classes for test data using the trained model
+test_pred_classes <- predict_latent(test_data, train_em_result, observed_cols)
+
+# --- Evaluation of Clustering Quality ---
+sil <- silhouette(test_pred_classes, dist(test_data[, observed_cols]))
+cat("\nAverage Silhouette Width:", mean(sil[, 3]), "\n")
+
+# Evaluate clustering with respect to the outcome variable (Unemployment)
+par(mfrow = c(1, length(outcome_vars)))
+for (col in outcome_vars) {
+  cat("\n", col, "\n")
+  tbl <- table(Predicted = test_pred_classes, Actual = test_data[[col]])
+  print(tbl)
+  
+  ari <- adjustedRandIndex(test_pred_classes, test_data[[col]])
+  cat("Adjusted Rand Index:", ari, "\n")
+  
+  # Calculate effect size (eta-squared)
+  aov_model <- aov(test_data[[col]] ~ as.factor(test_pred_classes))
+  eta2 <- summary(aov_model)[[1]][["Sum Sq"]][1] / sum(summary(aov_model)[[1]][["Sum Sq"]])
+  cat("Effect Size (Eta-squared):", round(eta2, 3), "\n")
+  
+  boxplot(train_data[[col]] ~ train_data$latent_class,
+          main = paste("Train Latent Class vs", col),
+          xlab = "Latent Class", ylab = col)
+}
+
+# --- Causal Analysis: Checking Covariate Balance Across Latent Classes ---
+# Here we check whether the confounder ("Inflation, consumer prices (annual %)") is balanced
+# across the latent classes discovered by the clustering.
+table1 <- CreateTableOne(vars = confounders, strata = "latent_class", data = train_data, test = FALSE)
+print(table1)
+
+# --- Causal Analysis: Regression Adjusting for the Confounder ---
+# Use a regression model to estimate the association between the latent classes and the unemployment outcome,
+# while adjusting for the key confounder.
+# Note: By including the confounder in the model, we help control for its effect as assumed in our DAG.
+causal_model <- lm(`Unemployment, total (% of total labor force) (national estimate)` ~ factor(latent_class) + `Inflation, consumer prices (annual %)`, data = train_data)
+summary(causal_model)
+
+# --- Optional: Visualization of Confounder Distribution Across Latent Classes ---
+# This plot helps visually assess balance for the confounder.
+library(ggplot2)
+ggplot(train_data, aes(x = factor(latent_class), y = `Inflation, consumer prices (annual %)`)) +
+  geom_boxplot() +
+  labs(title = "Distribution of Inflation (Confounder) by Latent Class",
+       x = "Latent Class",
+       y = "Inflation, consumer prices (annual %)")
+
+
+```
+
+
+```{R}
+# --- Load Necessary Libraries ---
+library(mvtnorm)
+library(mclust)
+library(cluster)       # For silhouette analysis
+library(factoextra)    # For clustering metrics
+library(psych)         # For effect size calculations
+library(tableone)      # For balance checking across groups
+library(ggplot2)
+
+# --- Data Preprocessing ---
+set.seed(123)
+# Read data
+raw_data <- read.csv("Canada_economics.csv", stringsAsFactors = FALSE)
+
+# Remove non-informative columns
+data <- subset(raw_data, select = -c(Country.Name, Country.Code, Series.Code))
+rownames(data) <- data$Series.Name
+
+# Remove the "Series.Name" column since its values are now row names.
+data <- subset(data, select = -Series.Name)
+
+# Transpose the data frame so that the original rows become columns.
+data <- as.data.frame(t(data))
+data$Year <- 1974:2023
+rownames(data) <- NULL
+data <- data[, c(ncol(data), 1:(ncol(data)-1))]
+
+# Remove constant columns and clean missing values
+const_cols <- sapply(data, function(x) length(unique(x)) == 1)
+data <- data[, !const_cols]
+data[data == ".."] <- NA
+
+data <- na.omit(data)
+data <- data[!duplicated(data), ]
+
+# Convert character columns to numeric factors if necessary
+char_cols <- sapply(data, is.character)
+data[, char_cols] <- lapply(data[, char_cols], function(x) as.numeric(as.factor(x)))
+
+# Standardize numeric features
+numeric_features <- sapply(data, is.numeric)
+data[, numeric_features] <- scale(data[, numeric_features])
+
+# --- Create Treatment Indicator ---
+# Here we designate "Inflation, consumer prices (annual %)" as our treatment.
+# Since the data are standardized, a value above 0 is considered "High" inflation,
+# and below or equal to 0 is "Low" inflation.
+data$HighInflation <- ifelse(data[["Inflation, consumer prices (annual %)"]] > 0, 1, 0)
+data$HighInflation <- factor(data$HighInflation, levels = c(0, 1), labels = c("Low", "High"))
+
+# --- Define Variables for Analysis ---
+# Outcome variable: Unemployment
+outcome_vars <- c("Unemployment, total (% of total labor force) (national estimate)")
+
+# Observed covariates used for latent regime extraction (exclude the treatment variable).
+observed_cols <- c("Year",
+                   "GDP per capita growth (annual %)",
+                   "GDP growth (annual %)",
+                   "Tax revenue (% of GDP)",
+                   "Inflation, GDP deflator (annual %)",
+                   "Trade (% of GDP)",
+                   "Food imports (% of merchandise imports)",
+                   "Food exports (% of merchandise exports)",
+                   "GDP per capita (current US$)")
+
+# --- Revised EM Algorithm for GMM ---
+em_gmm <- function(data, K, observed_cols, max_iter = 100, tol = 1e-4, n_init = 5){
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  D <- ncol(data_mat)
+  
+  best_model <- NULL
+  best_ll <- -Inf
+  
+  # Multiple initializations to avoid local optima
+  for(init in 1:n_init) {
+    # Initialize centers randomly from the data (or use k-means initialization)
+    mu <- data_mat[sample(1:N, K), ]
+    pi_k <- rep(1/K, K)
+    sigma <- array(rep(diag(D), K), dim = c(D, D, K))
+    
+    log_likelihood_old <- -Inf
+    for (iter in 1:max_iter){
+      # E-step: Compute log responsibilities for each component
+      log_q <- matrix(0, N, K)
+      for (k in 1:K){
+        sigma_reg <- sigma[,,k] + diag(1e-6, D)
+        log_q[, k] <- log(pi_k[k]) + dmvnorm(data_mat, mean = mu[k,], sigma = sigma_reg, log = TRUE)
+      }
+      # Normalize using the log-sum-exp trick
+      log_row_max <- apply(log_q, 1, max)
+      log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+      q <- exp(log_q - log_sum_exp)
+      
+      # M-step: Update effective cluster sizes, mixing proportions, means, and covariances
+      Nk <- colSums(q)
+      pi_k <- Nk / N
+      for (k in 1:K){
+        mu[k,] <- colSums(q[, k] * data_mat) / Nk[k]
+        diff <- sweep(data_mat, 2, mu[k,])
+        sigma[,,k] <- (t(diff) %*% (diff * q[, k]) / Nk[k]) + diag(1e-6, D)
+      }
+      
+      log_likelihood_new <- sum(log_sum_exp)
+      if(abs(log_likelihood_new - log_likelihood_old) < tol) break
+      log_likelihood_old <- log_likelihood_new
+    }
+    
+    # Store the best model found across initializations
+    if(log_likelihood_new > best_ll){
+      best_model <- list(mu = mu, sigma = sigma, pi = pi_k, q = q, log_likelihood = log_likelihood_new)
+      best_ll <- log_likelihood_new
+    }
+  }
+  
+  return(best_model)
+}
+
+# --- Prediction Function using Log Probabilities ---
+predict_latent <- function(data, model, observed_cols) {
+  data_mat <- as.matrix(data[, observed_cols])
+  N <- nrow(data_mat)
+  K <- length(model$pi)
+  
+  log_q <- matrix(0, N, K)
+  for (k in 1:K) {
+    sigma_reg <- model$sigma[,,k] + diag(1e-6, ncol(data_mat))
+    log_q[, k] <- log(model$pi[k]) + dmvnorm(data_mat, mean = model$mu[k,], sigma = sigma_reg, log = TRUE)
+  }
+  # Normalize using the log-sum-exp trick
+  log_row_max <- apply(log_q, 1, max)
+  log_sum_exp <- log_row_max + log(rowSums(exp(log_q - log_row_max)))
+  q <- exp(log_q - log_sum_exp)
+  
+  apply(q, 1, which.max)
+}
+
+# --- Train-Test Split ---
+set.seed(123)
+train_idx <- sample(seq_len(nrow(data)), size = 0.8 * nrow(data))
+train_data <- data[train_idx, ]
+test_data <- data[-train_idx, ]
+
+# --- EM Clustering on Training Data ---
+# Here we extract latent regimes (economic conditions) using only the observed economic indicators.
+train_em_result <- em_gmm(train_data, K = 10, observed_cols = observed_cols, max_iter = 100, tol = 1e-4, n_init = 20)
+train_data$latent_class <- apply(train_em_result$q, 1, which.max)
+
+# Use the trained model to predict latent classes for test data if needed
+test_pred_classes <- predict_latent(test_data, train_em_result, observed_cols)
+
+# --- Clustering Quality Evaluation ---
+sil <- silhouette(train_data$latent_class, dist(train_data[, observed_cols]))
+cat("\nAverage Silhouette Width (Train):", mean(sil[, 3]), "\n")
+
+# --- Causal Analysis ---
+# Now we estimate the effect of the treatment (High vs. Low inflation) on unemployment,
+# controlling for latent economic regimes captured by the latent classes.
+causal_model <- lm(`Unemployment, total (% of total labor force) (national estimate)` ~ HighInflation + factor(latent_class),
+                   data = train_data)
+summary(causal_model)
+
+# --- Optional: Visualization ---
+# Plot the distribution of unemployment by treatment status.
+ggplot(train_data, aes(x = HighInflation, y = `Unemployment, total (% of total labor force) (national estimate)`)) +
+  geom_boxplot() +
+  labs(title = "Unemployment by Inflation Regime", x = "Inflation Regime (Treatment)", y = "Unemployment")
+
+# Check the balance of latent classes across high and low inflation regimes.
+table_treatment_latent <- table(train_data$HighInflation, train_data$latent_class)
+print(table_treatment_latent)
+
+# Balance checking for other covariates between treatment groups using tableone
+covariates_for_balance <- observed_cols  # these capture the economic environment
+table1 <- CreateTableOne(vars = covariates_for_balance, strata = "HighInflation", data = train_data, test = FALSE)
+print(table1)
+```
+
+
+
+
+
+
+
+
+
+

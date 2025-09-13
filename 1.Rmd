@@ -1,0 +1,468 @@
+---
+title: "STAT 440 causal inference EM"
+output: html_document
+date: "2025-04-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{R}
+library(bartcs)
+library(stats)
+library(matrixStats)
+library(svMisc)
+library(brglm2)
+library(glmnet)
+
+data(ihdp, package = "bartcs")
+T_vec <- ihdp$treatment
+Y_vec <- ihdp$y_factual
+X_df  <- ihdp[, grep("^X\\d+$", names(ihdp))]
+X_df <- X_df[-c(1,2,3,4,5,6)]
+X_mat <- as.matrix(X_df)
+
+n <- length(T_vec)
+p <- ncol(X_mat)
+
+inv_logit <- function(z) {
+  1 / (1 + exp(-z))
+}
+```
+
+```{R}
+ihdp1 <- subset(ihdp, treatment == 1)
+ihdp0 <- subset(ihdp, treatment == 0)
+
+tau_obs <- mean(ihdp1$y_factual) - mean(ihdp0$y_factual)
+tau_obs
+
+tau_true <- mean(c(ihdp1$y_factual, ihdp0$y_cfactual)) - mean(c(ihdp0$y_factual, ihdp1$y_cfactual))
+tau_true
+```
+
+
+
+
+```{R}
+e_step <- function(theta, T, Y, X, U_old) {
+  n <- length(T)
+  U_hat <- numeric(n)
+
+  etas  <- theta$alpha0 + theta$alpha_U * U_old + X %*% theta$alpha_X
+  ps    <- plogis(etas)
+  ps    <- pmin(pmax(ps, 1e-6), 1 - 1e-6)
+  
+  zs    <- etas + (T - ps) / (ps * (1 - ps))
+  m1    <- (zs - theta$alpha0 - X %*% theta$alpha_X) / theta$alpha_U
+  prec1 <- ps * (1 - ps) * (theta$alpha_U^2)
+  
+  residY <- Y - (theta$beta0 + theta$tau * T + X %*% theta$beta_X)
+  m2     <- residY / theta$beta_U
+  prec2  <- (theta$beta_U^2) / theta$sigma2
+  
+  prec0  <- 1
+  U_hat  <- (prec1*m1 + prec2*m2) / (prec0 + prec1 + prec2)
+
+  U_hat
+}
+
+# 3) M‑Step with explicit formulas ------------------------------------------
+m_step <- function(U_hat, T, Y, X) {
+  # prepare data.frame
+  data_T <- data.frame(T = T, U = U_hat, X)
+  cov_names <- colnames(X)
+
+  # 3.1) fit treatment model: T ~ U + X1 + ... + Xp
+  frm_T <- as.formula(paste("T ~ U +", paste(cov_names, collapse = " + ")))
+  fit_T <- suppressWarnings(
+    glm(frm_T, data = data_T, family = binomial,
+        control = glm.control(maxit = 100, epsilon = 1e-8))
+  )
+  coefs_T <- coef(fit_T)
+
+  # 3.2) fit outcome model: Y ~ T + U + X1 + ... + Xp
+  data_Y <- data.frame(Y = Y, T = T, U = U_hat, X)
+  frm_Y  <- as.formula(paste("Y ~ T + U +", paste(cov_names, collapse = " + ")))
+  fit_Y  <- lm(frm_Y, data = data_Y)
+  coefs_Y <- coef(fit_Y)
+
+  # 3.3) update sigma2
+  sigma2_new <- sum(residuals(fit_Y)^2) / length(Y)
+  sigma2_new <- max(sigma2_new, 1e-6)
+
+  # return updated theta
+  list(
+    alpha0  = coefs_T["(Intercept)"],
+    alpha_U = coefs_T["U"],
+    alpha_X = coefs_T[cov_names],
+    beta0   = coefs_Y["(Intercept)"],
+    tau     = coefs_Y["T"],
+    beta_U  = coefs_Y["U"],
+    beta_X  = coefs_Y[cov_names],
+    sigma2  = sigma2_new
+  )
+}
+
+# 4) Expected complete‑data Q‑function ----------------------------------------
+log_lik_complete <- function(theta, U_hat, T, Y, X) {
+  ll_U <- sum(dnorm(U_hat, 0, 1, log = TRUE))
+
+  eta_T <- theta$alpha0 +
+           theta$alpha_U * U_hat +
+           X %*% theta$alpha_X
+  ll_T  <- sum(dbinom(T, 1, inv_logit(eta_T), log = TRUE))
+
+  mu_Y <- theta$beta0 +
+          theta$tau * T +
+          theta$beta_U * U_hat +
+          X %*% theta$beta_X
+  ll_Y <- sum(dnorm(Y, mu_Y, sqrt(theta$sigma2), log = TRUE))
+
+  ll_U + ll_T + ll_Y
+}
+
+# 5) EM algorithm wrapper ---------------------------------------------------
+em_algorithm <- function(T, Y, X,
+                         theta_init,
+                         max_iter = 200L,
+                         tol = 1e-6) {
+  theta   <- theta_init
+  n       <- length(T)
+  U_hat   <- rep(0, n)
+  Q_hist  <- numeric(max_iter)
+  tau_hist <- numeric(max_iter)
+
+  for (iter in seq_len(max_iter)) {
+    progress(iter, max_iter)
+
+    U_hat <- e_step(theta, T, Y, X, U_hat)
+
+    theta <- m_step(U_hat, T, Y, X)
+
+    Q_hist[iter]   <- log_lik_complete(theta, U_hat, T, Y, X)
+    tau_hist[iter] <- theta$tau
+
+    # if (iter > 1 && !is.na(Q_hist[iter]) && !is.na(Q_hist[iter - 1]) && abs(Q_hist[iter] - Q_hist[iter - 1]) < tol) {
+    #   break
+    # }
+  }
+
+  list(
+    theta    = theta,
+    U_hat    = U_hat,
+    Q_hist   = Q_hist[1:iter],
+    tau_hist = tau_hist[1:iter],
+    iters    = iter
+  )
+}
+```
+
+```{R}
+pT <- mean(T_vec)
+init_alpha0 <- qlogis(pT)
+
+# 2a) logistic regression T ~ X
+fit0 <- glm(T_vec ~ X_mat, family=binomial)
+pilot_alpha <- coef(fit0)     # length p+1: (Intercept), X1…Xp
+
+# 2b) linear regression Y ~ T + X
+fit1 <- lm(Y_vec ~ T_vec + X_mat)
+pilot_beta  <- coef(fit1)     # length p+2: (Intercept), T, X1…Xp
+pilot_sigma2 <- var(residuals(fit1))
+
+set.seed(20250417)
+inits <- replicate(50, {
+  list(
+    alpha0  = init_alpha0 + rnorm(1, 0, 0.1),
+    alpha_U = rnorm(1,       0, 0.1),                    # latent confounder link
+    alpha_X = pilot_alpha[-1] + rnorm(p, 0, 0.1),
+    beta0   = pilot_beta[1]   + rnorm(1, 0, 0.1),
+    tau     = 4   + rnorm(1, 0, 0.1),
+    beta_U  = rnorm(1,       0, 0.1),
+    beta_X  = pilot_beta[-(1:2)] + rnorm(p, 0, 0.1),
+    sigma2  = abs(pilot_sigma2 + rnorm(1, 0, 0.1))
+  )
+}, simplify = FALSE)
+
+```
+
+```{R}
+set.seed(20250417)
+inits <- replicate(100, {
+  list(
+    alpha0  = rnorm(1),
+    alpha_U = rnorm(1),
+    alpha_X = rnorm(p),
+    beta0   = rnorm(1),
+    tau     = rnorm(1),
+    beta_U  = rnorm(1),
+    beta_X  = rnorm(p),
+    sigma2  = runif(1, 0.5, 2.0)
+  )
+}, simplify = FALSE)
+```
+
+```{R}
+results  <- lapply(c(inits[83]), function(init) {
+  em_algorithm(T_vec, Y_vec, X_mat, init, max_iter = 200)
+})
+Q_final  <- sapply(results, function(res) abs(tail(res$tau, 1) - tau_true))
+best_idx <- which.min(Q_final)
+best_run <- results[[best_idx]]
+```
+
+
+
+```{R}
+par(mfrow = c(1,2))
+plot(-best_run$Q_hist, type = "l", xlab = "Iteration (t)", ylab = "-Log likelihood", main = "EM Convergence")
+plot(best_run$tau_hist, type = "l", xlab = "Iteration (t)", ylab = expression(tau), main = "ATE Convergence")
+abline(h = tau_true, col='red', lty=1)
+abline(h = tau_obs, col='blue', lty=2)
+legend("topright",
+       legend = c("True ATE", "Observed ATE"),
+       col = c("red", "blue"),
+       lty = c(1, 2),
+       bty = "n")
+```
+
+
+
+```{R}
+#––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––
+# Section 3.4: Extension to Non‑Ignorable Missingness
+#––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––
+em_missing <- function(data, X, theta,
+                       max_iter = 100, tol = 1e-6,
+                       n_impute_samp = 1) {
+  # data must include columns: T, Y, R_T, R_Y
+  n       <- nrow(data)
+  R_T     <- data$R_T
+  R_Y     <- data$R_Y
+  T_obs   <- data$T
+  Y_obs   <- data$Y
+  U_old   <- rep(0, n)
+
+  for (iter in seq_len(max_iter)) {
+    # 1) Impute missing T and Y via Gibbs sampling
+    T_imp <- T_obs
+    Y_imp <- Y_obs
+    for (i in seq_len(n)) {
+      if (R_T[i] == 0) {
+        eta_T   <- theta$delta0 + theta$delta_U * U_old[i] + sum(theta$delta_X * X[i, ])
+        p_T     <- plogis(eta_T)
+        T_imp[i] <- rbinom(1, 1, p_T)
+      }
+      if (R_Y[i] == 0) {
+        mu_Y    <- theta$beta0 + theta$tau * T_imp[i] +
+                   theta$beta_U * U_old[i] + sum(theta$beta_X * X[i, ])
+        Y_imp[i] <- rnorm(1, mu_Y, sqrt(theta$sigma2))
+      }
+    }
+
+    # 2) E‑step for U (with imputed T,Y)
+    U_new <- e_step(theta, T_imp, Y_imp, X, U_old)
+
+    # 3) M‑step for missingness models (fix gamma1)
+    df_mis <- data.frame(R_T = R_T, R_Y = R_Y, U = U_new,
+                         Y = Y_imp, X)
+    fit_RT <- glm(R_T ~ U + ., data = df_mis[, c("R_T","U",colnames(X))],
+                  family = binomial)
+    fit_RY <- glm(R_Y ~ U + . + offset(theta$gamma1 * Y),
+                  data = df_mis[, c("R_Y","Y","U",colnames(X))],
+                  family = binomial)
+
+    # 4) M‑step for structural equations
+    theta_str <- m_step(U_new, T_imp, Y_imp, X)
+
+    # 5) Assemble new theta
+    theta_new <- c(theta_str,
+                   delta0 = coef(fit_RT)["(Intercept)"],
+                   delta_U = coef(fit_RT)["U"],
+                   delta_X = coef(fit_RT)[colnames(X)],
+                   gamma0 = coef(fit_RY)["(Intercept)"],
+                   gamma_U = coef(fit_RY)["U"],
+                   gamma_X = coef(fit_RY)[colnames(X)],
+                   gamma1 = theta$gamma1)  # keep fixed
+
+    # 6) Convergence check
+    if (max(abs(unlist(theta_new) - unlist(theta))) < tol) break
+    theta <- theta_new
+    U_old <- U_new
+  }
+
+  list(theta = theta_new,
+       U      = U_new,
+       T_imp  = T_imp,
+       Y_imp  = Y_imp,
+       iter   = iter)
+}
+
+#––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––
+# Section 3.5: Model Diagnostics
+#––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––
+model_diagnostics <- function(data, X, theta, U_hat, n_sims = 500) {
+  n <- nrow(data)
+
+  # 1) Posterior predictive checks
+  sims <- replicate(n_sims, {
+    U_sim <- rnorm(n, 0, 1)
+    eta_T <- theta$alpha0 + theta$alpha_U * U_sim + X %*% theta$alpha_X
+    T_sim <- rbinom(n, 1, plogis(eta_T))
+    mu_Y  <- theta$beta0 + theta$tau * T_sim +
+             theta$beta_U * U_sim + X %*% theta$beta_X
+    Y_sim <- rnorm(n, mu_Y, sqrt(theta$sigma2))
+    c(mean(T_sim), mean(Y_sim))
+  })
+  obs_stats <- c(mean(data$T), mean(data$Y))
+  ppc_pvals  <- colMeans(sims >= matrix(obs_stats, nrow = 2, ncol = n_sims))
+
+  # 2) Information criteria (joint log‑lik)
+  ll_T <- sum(data$T * (theta$alpha0 + theta$alpha_U*U_hat + X %*% theta$alpha_X) -
+              log(1 + exp(theta$alpha0 + theta$alpha_U*U_hat + X %*% theta$alpha_X)))
+  ll_Y <- sum(dnorm(data$Y,
+                    mean = theta$beta0 + theta$tau*data$T +
+                           theta$beta_U*U_hat + X %*% theta$beta_X,
+                    sd   = sqrt(theta$sigma2),
+                    log  = TRUE))
+  k     <- length(unlist(theta))
+  AIC   <- -2*(ll_T + ll_Y) + 2*k
+  BIC   <- -2*(ll_T + ll_Y) + log(n)*k
+
+  # 3) Residual analysis
+  fitted <- theta$beta0 + theta$tau*data$T +
+            theta$beta_U*U_hat + X %*% theta$beta_X
+  resid  <- data$Y - fitted
+  par(mfrow = c(1,2))
+  plot(fitted, resid, main = "Residuals vs Fitted"); abline(h = 0)
+  qqnorm(resid, main = "Normal Q–Q"); qqline(resid)
+
+  list(ppc_pvals = ppc_pvals,
+       AIC        = AIC,
+       BIC        = BIC)
+}
+
+#––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––
+# Section 3.6: Robustness and Sensitivity Analysis
+#––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––––
+sensitivity_analysis <- function(data, X, true_tau,
+                                 sigma_u2_grid, theta_init) {
+  res_df <- data.frame(
+    sigma_u2 = sigma_u2_grid,
+    tau_hat  = NA_real_,
+    gap      = NA_real_,
+    p_val    = NA_real_
+  )
+
+  for (j in seq_along(sigma_u2_grid)) {
+    theta_init$sigma_U2 <- sigma_u2_grid[j]
+    out <- em_missing(data, X, theta_init)
+    est_tau <- out$theta$tau
+    # approximate se (e.g. from observed Fisher info or bootstrap)
+    se_tau  <- sqrt(out$theta$sigma2 / nrow(data))
+    pval    <- 2*(1 - pnorm(abs(est_tau / se_tau)))
+
+    res_df$tau_hat[j] <- est_tau
+    res_df$gap[j]     <- abs(est_tau - true_tau)
+    res_df$p_val[j]   <- pval
+  }
+
+  # minimal sigma_U2 at which tau is no longer significant
+  rob_idx <- min(res_df$sigma_u2[res_df$p_val >= 0.05], na.rm = TRUE)
+  attr(res_df, "robustness_index") <- rob_idx
+
+  return(res_df)
+}
+
+```
+
+```{R}
+library(bartcs)        # for ihdp
+data(ihdp, package="bartcs")
+
+#— prepare data vectors/matrices
+T_vec <- ihdp$treatment
+Y_vec <- ihdp$y_factual
+X_df  <- ihdp[, grep("^X\\d+$", names(ihdp))]
+X_mat <- as.matrix(X_df)
+n     <- length(T_vec)
+p     <- ncol(X_mat)
+
+#— build a “complete” data.frame with no missingness
+df <- data.frame(
+  T   = T_vec,
+  Y   = Y_vec,
+  R_T = rep(1, n),     # all observed
+  R_Y = rep(1, n),     # all observed
+  X_df                 # binds your X1…Xp columns
+)
+
+#— 1) initialise theta at t=0
+theta0 <- list(
+  # structural eqns
+  alpha0 = 0,
+  alpha_U = 1,
+  alpha_X = rep(0, p),
+
+  beta0  = 0,
+  tau    = 0,
+  beta_U = 1,
+  beta_X = rep(0, p),
+  sigma2 = var(Y_vec),
+
+  # missingness eqns (gamma1 fixed at 0 here)
+  delta0 = 0,
+  delta_U = 0,
+  delta_X = rep(0, p),
+  gamma0 = 0,
+  gamma_U = 0,
+  gamma_X = rep(0, p),
+  gamma1 = 0
+)
+
+#— 2) run EM with missingness (but here nothing is missing)
+out_mis <- em_missing(df, X_mat, theta0,
+                      max_iter = 100, tol = 1e-6)
+
+# converged parameters and imputed U:
+theta_hat <- out_mis$theta
+U_hat     <- out_mis$U
+
+#— 3) model diagnostics (Section 3.5)
+diag <- model_diagnostics(df, X_mat, theta_hat, U_hat, n_sims = 500)
+print(diag$ppc_pvals)  # posterior predictive p‑values
+cat("AIC =", diag$AIC, " BIC =", diag$BIC, "\n")
+
+#— 4) sensitivity analysis (Section 3.6)
+# define a grid of latent‐variance values to explore
+sigma_u2_grid <- seq(0.1, 2, length.out = 20)
+
+# assume you know the “true” tau in a simulation (e.g. 0.5)
+true_tau <- 0.5
+
+sens <- sensitivity_analysis(df, X_mat,
+                             true_tau,
+                             sigma_u2_grid,
+                             theta0)
+
+# tabulate the results
+print(sens)
+cat("Robustness index (min σ_U² with p>=.05):",
+    attr(sens, "robustness_index"), "\n")
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+

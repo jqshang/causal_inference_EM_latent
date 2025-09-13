@@ -1,0 +1,150 @@
+---
+title: "STAT 440 causal inference EM"
+output: html_document
+date: "2025-04-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{R}
+library(bartcs)
+library(stats)
+library(matrixStats)
+library(svMisc)
+library(brglm2)
+library(glmnet)
+```
+
+```{R}
+#–– 0) Dependencies and data loading ––
+#install.packages(c("bartcs","mvtnorm"), repos="https://cloud.r-project.org")
+library(bartcs)
+library(stats)
+library(mvtnorm)
+
+# IHDP: Infant Health and Development Program data
+data(ihdp, package = "bartcs")      # :contentReference[oaicite:0]{index=0}
+
+# Extract outcome Y, treatment T, and covariates X1–X25
+Y <- ihdp$y_factual
+T <- ihdp$treatment
+X <- as.matrix(ihdp[, paste0("X", 1:25)])
+n <- length(Y)
+
+#–– 1) E‐step: compute posterior mean of U via Laplace approximation ––
+e_step <- function(Y, T, X, params) {
+  U_hat <- numeric(n)
+  for (i in seq_len(n)) {
+    xi <- X[i, ]
+    ti <- T[i]
+    yi <- Y[i]
+    # log‐posterior of U_i (up to constant)
+    logpost <- function(u) {
+      eta_t <- params$alpha0 + params$alphaU * u + crossprod(params$alphaX, xi)
+      mu_y  <- params$beta0 + params$tau * ti + params$betaU * u + crossprod(params$betaX, xi)
+      lp <- 
+        -(u^2)/2 +
+        ti * eta_t - log1p(exp(eta_t)) -
+        0.5/params$sigma2 * (yi - mu_y)^2
+      return(lp)
+    }
+    # Find mode via univariate optimize
+    mode_u <- optimize(f = function(u) -logpost(u), interval = c(-5, 5))$minimum
+    # Approximate variance via second derivative
+    h <- 1e-5
+    lpp  <- logpost(mode_u + h)
+    lmm  <- logpost(mode_u - h)
+    l0   <- logpost(mode_u)
+    second_deriv <- (lpp - 2*l0 + lmm) / h^2
+    var_u <- -1 / second_deriv
+    U_hat[i] <- mode_u
+  }
+  return(U_hat)
+}
+
+#–– 2) M‐step: update (α,β,τ,σ²) via GLM and LM ––
+m_step <- function(U_hat, Y, T, X) {
+  # (i) Fit logistic for T ~ U + X
+  fit_t <- suppressWarnings(glm(T ~ U_hat + X, family = binomial(link = "logit"), control = glm.control(maxit = 100, epsilon = 1e-8)))
+  a0   <- coef(fit_t)[1]
+  aU   <- coef(fit_t)["U_hat"]
+  aX   <- coef(fit_t)[-(1:2)]
+  
+  # (ii) Fit linear regression for Y ~ T + U + X
+  fit_y <- lm(Y ~ T + U_hat + X)
+  b0   <- coef(fit_y)[1]
+  tau  <- coef(fit_y)["T"]
+  bU   <- coef(fit_y)["U_hat"]
+  bX   <- coef(fit_y)[-(1:3)]
+  s2   <- sum(residuals(fit_y)^2) / n
+  
+  # Compute observed‐data log‐likelihood (approximate)
+  ll_t <- logLik(fit_t)
+  ll_y <- sum(dnorm(Y, predict(fit_y), sqrt(s2), log = TRUE))
+  
+  return(list(
+    alpha0 = a0, alphaU = aU, alphaX = aX,
+    beta0  = b0, tau    = tau, betaU  = bU, betaX = bX,
+    sigma2 = s2, loglik = as.numeric(ll_t) + ll_y
+  ))
+}
+
+#–– 3) Full EM routine ––
+em_algorithm <- function(Y, T, X, max_iter = 100, tol = 1e-6) {
+  # Random initialization
+  params <- list(
+    alpha0 = 0, alphaU = rnorm(1), alphaX = rep(0, ncol(X)),
+    beta0  = 0, tau    = mean(Y[T==1]) - mean(Y[T==0]),
+    betaU  = rnorm(1), betaX = rep(0, ncol(X)),
+    sigma2 = var(Y)
+  )
+  ll_trace  <- numeric(max_iter)
+  tau_trace <- numeric(max_iter)
+  
+  for (it in seq_len(max_iter)) {
+    U_hat <- e_step(Y, T, X, params)
+    newp  <- m_step(U_hat, Y, T, X)
+    
+    ll_trace[it]  <- newp$loglik
+    tau_trace[it] <- newp$tau
+    
+    # Check convergence
+    if (it > 1 && abs(ll_trace[it] - ll_trace[it-1]) < tol) {
+      break
+    }
+    params <- newp
+  }
+  
+  list(params = params,
+       loglik = ll_trace[1:it],
+       tau    = tau_trace[1:it])
+}
+
+#–– 4) Multiple starts and pick best ––
+set.seed(2025)
+best_fit <- NULL
+best_ll  <- -Inf
+for (s in 1:5) {
+  res <- em_algorithm(Y, T, X)
+  final_ll <- tail(res$loglik, 1)
+  if (final_ll > best_ll) {
+    best_ll  <- final_ll
+    best_fit <- res
+  }
+}
+
+#–– 5) Plot EM convergence ––
+par(mfrow = c(1,2))
+plot(best_fit$loglik, type = "l", xlab = "Iteration", ylab = "Log‑likelihood",
+     main = "EM Convergence")
+plot(best_fit$tau, type = "l", xlab = "Iteration", ylab = "ATE (τ)",
+     main = "ATE Estimate")
+
+```
+
+
+
+
+
